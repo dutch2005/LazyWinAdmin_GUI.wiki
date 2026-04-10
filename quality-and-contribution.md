@@ -1,75 +1,114 @@
 ---
 title: "Quality & Contribution"
-description: "Testing strategy, CI/CD, and how to contribute."
+description: "Test suite, coding conventions, and how to contribute."
 ---
 
 # Quality & Contribution
 
-Maintaining enterprise-grade quality in a community-driven project requires rigorous automated testing and clear contribution guidelines.
+---
 
-## Testing Strategy: Pester
+## Test suite
 
-We use **Pester**, the ubiquitous PowerShell testing framework, for all code validation.
+All logic is covered by **Pester v5** unit tests. There are no integration tests that require live machines, WinRM, or cloud accounts — every function is tested with mocked dependencies.
 
-### Test Structure
-Tests are located in `LazyWinAdminModule/Tests/` and follow the `*.Tests.ps1` naming convention.
+**Current state: 228 tests, 0 failures.**
 
-| Test Type | Target | Focus |
-| :--- | :--- | :--- |
-| **Unit Tests** | `Private/` functions | Logic consistency and error handling without remote connections. |
-| **Integration Tests** | `Public/` and `UI` | End-to-end flow from button click to output. |
-
-### Example: Service Management Test
-The following test ensures that `Get-ComputerService` correctly filters for stopped automatic services.
-*(Reference: LazyWinAdminModule/Tests/Get-ComputerService.Tests.ps1:1)*
+### Running the tests
 
 ```powershell
-Describe "Get-ComputerService Logic" {
-    It "Filters stopped automatic services correctly" {
-        $mockServices = @(
-            [PSCustomObject]@{ Status = 'Stopped'; StartType = 'Automatic'; Name = 'Svc1' },
-            [PSCustomObject]@{ Status = 'Running'; StartType = 'Automatic'; Name = 'Svc2' }
-        )
-        # ... logic validation ...
+# Summary (auto-installs Pester 5+ if missing)
+pwsh -NoProfile -File .\LazyWinAdminModule\Tests\Run-Tests.ps1
+
+# Detailed output
+pwsh -NoProfile -File .\LazyWinAdminModule\Tests\Run-Tests.ps1 -Output Detailed
+
+# Single suite
+pwsh -NoProfile -File .\LazyWinAdminModule\Tests\Run-Tests.ps1 -Suite Integrity
+pwsh -NoProfile -File .\LazyWinAdminModule\Tests\Run-Tests.ps1 -Suite Functions
+```
+
+### Test structure
+
+| File | What it covers |
+|---|---|
+| `Integrity.Tests.ps1` | Module manifest, file structure, XAML validity, ApplicationState class |
+| `Functions.Tests.ps1` | All 24 private functions — parameter validation, logic, error paths, local routing |
+
+### Example: service control tests
+
+`Invoke-ComputerServiceControl` (v1.3.0) ships with 16 dedicated tests.
+Key pattern — use `Mock` on `Invoke-CimMethod` and assert on the output string with `-Match`:
+
+```powershell
+Describe 'Invoke-ComputerServiceControl' {
+    Context 'Start action succeeds' {
+        BeforeAll {
+            Mock Get-CimInstance { [PSCustomObject]@{ Name = 'spooler' } }
+            Mock Invoke-CimMethod { [PSCustomObject]@{ ReturnValue = 0 } }
+        }
+        It 'Returns [OK] message' {
+            $r = Invoke-ComputerServiceControl -ComputerName 'SRV01' `
+                     -ServiceName 'spooler' -Action Start
+            $r | Should -Match '^\[OK\].*spooler.*Started'
+        }
     }
 }
 ```
 
-## CI/CD Pipeline: GitHub Actions
+> **Why `-Match` instead of `-BeLike`?**
+> PowerShell's `-like` treats `[OK]` as a character class (matching a single char O or K), not a literal string.
+> Use regex `-Match` with `\[OK\]` to assert on the exact bracket syntax.
 
-Every push to `main` or pull request triggers our automated verification pipeline.
+### Mocking `Invoke-CimMethod`
 
-### Workflow: PowerShell Pester Tests
-The pipeline executes on an `ubuntu-latest` runner using `pwsh` (PowerShell Core). It automatically discovers and runs all Pester tests in the repository.
-*(Reference: .github/workflows/powershell-tests.yml:1)*
+Functions that call `Invoke-CimMethod -InputObject [CimInstance]` cannot be mocked with `PSCustomObject` — the parameter type constraint rejects it before Pester can intercept.
+All service-control CIM calls use `-Query [string]` instead, which has no type constraint:
 
-```mermaid
-graph TD
-    A[Push/PR] --> B[GitHub Action Trigger]
-    B --> C[Checkout Code]
-    C --> D[Initialize Pester]
-    D --> E[Execute ./LazyWinAdminModule/Tests/*.Tests.ps1]
-    E --> F{All Pass?}
-    F -- Yes --> G[Green Checkmark]
-    F -- No --> H[Fail Build / Block PR]
-    
-    style A fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style B fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style C fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style D fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style E fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style F fill:#161b22,stroke:#30363d,color:#e6edf3
-    style G fill:#2d333b,stroke:#2ea043,color:#e6edf3
-    style H fill:#2d333b,stroke:#f85149,color:#e6edf3
+```powershell
+# Mockable
+Invoke-CimMethod -Query "SELECT * FROM Win32_Service WHERE Name='spooler'" -MethodName 'StartService'
 ```
 
-## Contribution Guidelines
+---
 
-1.  **Branching**: Create a feature branch from `main` (e.g., `feat/my-new-tab`).
-2.  **Logic First**: Implement your logic in a new file within `LazyWinAdminModule/Private/`.
-3.  **Test Always**: Add a corresponding Pester test in `LazyWinAdminModule/Tests/`.
-4.  **UI Integration**: Add necessary XAML to `MainView.xaml` and register events in `Start-LazyWinAdmin.ps1`.
-5.  **Documentation**: Update the `README.md` or wiki pages if your change introduces new requirements or core features.
+## Coding conventions
+
+### Private functions
+
+- One function per file, filename = function name + `.ps1`
+- `[CmdletBinding()]` on every function
+- `$isLocal` pattern for all CIM functions (see [Architecture Deep Dive](architecture-deep-dive))
+- Return strings prefixed with `[OK]`, `[!]`, or `Error:` for uniform output box handling
+- No stack traces, credential values, or exception detail in return strings
+
+### UI handlers (Start-LazyWinAdmin.ps1)
+
+- Every handler starts with the relevant pre-flight guard (`$RequireComputerName`, `$RequireCloudSession`, `$RequireExchangeSession`)
+- Background work is dispatched via `Start-ThreadJob` with an `-InitializationScript` that dot-sources the required private function
+- `Register-ObjectEvent` enqueues results into `$state.SyncHash.UIQueue`
+- The `DispatcherTimer` (50 ms) drains the queue on the UI thread
+
+### XAML (MainView.xaml)
+
+- Control names follow `lv` (ListView), `btn` (Button), `txt` (TextBox), `lbl` (Label), `cb` (CheckBox/ComboBox) prefixes
+- All layout uses `Grid` — avoid `StackPanel` for anything that needs scrolling or resizing
+- Keep XAML free of code-behind logic; all event wiring happens in PowerShell
 
 ---
+
+## Contribution workflow
+
+1. **Fork** `dutch2005/LazyWinAdmin_GUI` and create a feature branch from `master`
+   (e.g. `feat/my-new-tab`)
+2. **Add the private function** in `LazyWinAdminModule/Private/MyFunction.ps1`
+3. **Write tests** in `Functions.Tests.ps1` — cover parameter validation, happy path, error path, and local routing
+4. **Wire the UI** — add XAML controls to `MainView.xaml`, register handlers in `Start-LazyWinAdmin.ps1`
+5. **Run the full test suite** — `pwsh -File .\LazyWinAdminModule\Tests\Run-Tests.ps1`
+6. **Update README.md** and the relevant wiki page(s)
+7. Open a pull request against `dutch2005/LazyWinAdmin_GUI` `master`
+
+> If you intend to contribute back to `lazywinadmin/LazyWinAdmin_GUI` (the upstream), note that the fork's history diverges from the upstream's `master`. Open a separate PR there using the bridge-branch approach described in the PR #8 description.
+
+---
+
 *Thank you for helping keep LazyWinAdmin modernized and stable.*
